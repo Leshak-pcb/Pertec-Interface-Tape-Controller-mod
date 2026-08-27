@@ -9,7 +9,7 @@
 
 //  LED definitions.
 
-#define LED1_GPIO      GPIOA    // LED 1 control
+/*#define LED1_GPIO      GPIOA    // LED 1 control
 #define LED1_BIT       GPIO6
 #define LED1_INIT      _OUT_PULLUP_SET
 
@@ -20,6 +20,7 @@
 #define LED_GPIO      GPIOA     // for the group of LEDs
 #define LED_BIT       (LED1_BIT | LED2_BIT)
 #define LED_INIT      _OUT_PULLUP_SET
+*/
 
 //  USART definitions.
 
@@ -71,7 +72,7 @@
 
 #define PDATA_GPIO	GPIOE		// Data register
 #define PDATA_GPIO_BSRR GPIOE_BSRR
-#define PDATA_BIT	0xff		// 8 bits
+#define PDATA_BIT	0xff00		// 8 bits (high order)
 #define PDATA_INIT	_IN_NONE	// set to input initially
 
 // Master control register--active low.
@@ -83,8 +84,8 @@
 #define PCTRL_LBUF	GPIO4		// Load buffer bit
 #define PCTRL_SSEL	GPIO3		// Status register select (GPIO2 is
                                         // used by SDIO
-#define PCTRL_CSEL0	GPIO7		// Select command register 0
-#define PCTRL_CSEL1	GPIO6		// Select command register 1
+#define PCTRL_CSEL0	GPIO6		// Select command register 0
+#define PCTRL_CSEL1	GPIO7		// Select command register 1
 #define PCTRL_TACK	GPIO0		// Transfer acknowledge
 
 #define PCTRL_BIT (PCTRL_DDIR | PCTRL_LBUF | \
@@ -93,14 +94,14 @@
 
 // Command register - 2 sets
 
-#define PCMD_GPIO	GPIOC		// Pertec command register
-#define PCMD_GPIO_BSRR  GPIOC_BSRR
+#define PCMD_GPIO	GPIOA		// Pertec command register
+#define PCMD_GPIO_BSRR  GPIOA_BSRR
 #define PCMD_BIT	0xff		// 8 bits
 #define PCMD_INIT	_OUT_PULLUP_SET	// see definitions below
 
 // Status registers - 2 sets
 
-#define PSTAT_GPIO	GPIOE		// Pertec status register  
+#define PSTAT_GPIO	GPIOD		// Pertec status register  
 #define PSTAT_BIT	0xff00		// 8 bits (high order)
 #define PSTAT_INIT	_IN_NONE	// always input
 
