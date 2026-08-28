@@ -35,9 +35,9 @@ DEVICE=STM32F4
 FLOAT_OPT=-mfloat-abi=hard -mfpu=fpv4-sp-d16
 
 # Use the following to do serial I/O debug
-# F4DEFINES=-D SERIAL_DEBUG=1
-
-F4DEFINES=
+#F4DEFINES=-D SERIAL_DEBUG=1
+F4DEFINES=-D USE_USB=1
+#F4DEFINES=-D USE_UART=1
 COMPILE_INC=-I$(OCM3DIR)/include -Iinc
 LINK_DIR=-L$(OCM3DIR)/lib
 
