@@ -47,7 +47,7 @@ void InitGPIO( void)
 
 //  The initialization list.  
 
-  GPIO_INIT( LED);		// two LEDs
+//  GPIO_INIT( LED);		// two LEDs
   GPIO_INIT( USART);		// USART Rx, Tx
   GPIO_INIT( SDIO_DATA);	// SDIO data
   GPIO_INIT( SDIO_SCK);		// SDIO clock
@@ -165,7 +165,7 @@ void sys_tick_handler( void)
 
   if ( !(Milliseconds & 0x3ff))
   {  // Every 1024 milliseconds, blink LED
-    G_TOGGLE( LED1);    // LED1 on/off 
+  //  G_TOGGLE( LED1);    // LED1 on/off 
   }
 } // sys_tick_handler
 

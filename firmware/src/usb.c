@@ -1,3 +1,4 @@
+#ifdef USE_USB
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -32,7 +33,7 @@
 #define INTERFACE_NO_2 2
 
 #define USB_PACKET_SIZE 64
-#define INPUT_QUEUE_SIZE 1024+64        // size of input queue
+#define INPUT_QUEUE_SIZE (1024+64)        // size of input queue
 
 //	Prototypes.
 
@@ -63,9 +64,9 @@ static const struct
   .bLength = USB_DT_DEVICE_SIZE,
   .bDescriptorType = USB_DT_DEVICE,
   .bcdUSB = 0x0200,
-  .bDeviceClass = USB_CLASS_CDC,
-  .bDeviceSubClass = 0,
-  .bDeviceProtocol = 0,
+  .bDeviceClass = 0xEF,
+  .bDeviceSubClass = 0x02,
+  .bDeviceProtocol = 0x01,
   .bMaxPacketSize0 = 64,
   .idVendor = 0x0483,         // ST Microelectronics
   .idProduct = 0x5740,        // STM32F407--the easiest one we can use
@@ -228,11 +229,26 @@ static const struct usb_interface_descriptor msc_iface[] =
   }
 };
 
+static const struct usb_iface_assoc_descriptor assoc_descr[] = 
+{
+	{
+	.bLength = USB_DT_INTERFACE_ASSOCIATION_SIZE,
+	.bDescriptorType = USB_DT_INTERFACE_ASSOCIATION,
+	.bFirstInterface = 0,  //  First associated interface is comm_iface, interface ID is 0
+	.bInterfaceCount = 2,  //  We have 2 associated interfaces: comm_iface and data_iface
+	.bFunctionClass = USB_CLASS_CDC,            //  This is a USB CDC (Comms Device Class) interface
+	.bFunctionSubClass = USB_CDC_SUBCLASS_ACM,  //  That implements ACM (Abstract Control Model)
+	.bFunctionProtocol = USB_CDC_PROTOCOL_AT,   //  Using the AT protocol
+	.iFunction = 0  //  Name of Serial Port (index of string descriptor)
+	}
+};
+
 static const struct usb_interface ifaces[] = 
 {
   {
     .num_altsetting = 1,
     .altsetting = comm_iface,
+	.iface_assoc = assoc_descr,
   },
   {
     .num_altsetting = 1,
@@ -259,8 +275,8 @@ static const struct usb_config_descriptor config_descr =
 
 static const char *usb_strings[] = 
 {
+  "Tubatstuff",
   "Tape Controller",
-  "",
   usb_serial_number,
 };
 
@@ -476,9 +492,9 @@ int USInit(void)
                read_block,
                write_block);
 
-
-  return 0;               
+  return 0;    
 } // USInit
+
 
 void otg_fs_isr(void) 
 {
@@ -670,7 +686,7 @@ int USWriteBlock( uint8_t *What, int Count)
 
   while ( Count != 0)
   {
-      thisPass = ( Count >= USB_PACKET_SIZE) ? USB_PACKET_SIZE-1 : Count;
+      thisPass = ( Count >= USB_PACKET_SIZE) ? USB_PACKET_SIZE : Count;
       
       while( usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
            What, thisPass) == 0)
@@ -681,3 +697,4 @@ int USWriteBlock( uint8_t *What, int Count)
   return 0;
 
 } //  USWriteBlock
+#endif
