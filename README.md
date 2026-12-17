@@ -1,5 +1,8 @@
 This is the repository for a controller to formatted Pertec tape interface.
 
+Modified HostUSBonly by nsafran1217 for my hardware + few optimizations for Win host and my drive (StorageTek 9914).
+Reading is pretty slow, but at least drive repositions way less
+
 The directories are as follows:
 
 	doc - Documentation
