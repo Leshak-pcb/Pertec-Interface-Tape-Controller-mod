@@ -8,8 +8,8 @@
 #define _AF_PULLUP     GPIO_MODE_AF,GPIO_PUPD_PULLUP,-1
 
 //  LED definitions.
-
-/*#define LED1_GPIO      GPIOA    // LED 1 control
+/*
+#define LED1_GPIO      GPIOA    // LED 1 control
 #define LED1_BIT       GPIO6
 #define LED1_INIT      _OUT_PULLUP_SET
 
@@ -21,7 +21,6 @@
 #define LED_BIT       (LED1_BIT | LED2_BIT)
 #define LED_INIT      _OUT_PULLUP_SET
 */
-
 //  USART definitions.
 
 #define USART_RX_GPIO   GPIOA   // USART receive
@@ -72,7 +71,7 @@
 
 #define PDATA_GPIO	GPIOE		// Data register
 #define PDATA_GPIO_BSRR GPIOE_BSRR
-#define PDATA_BIT	0xff00		// 8 bits (high order)
+#define PDATA_BIT	0xff00		// 8 bits
 #define PDATA_INIT	_IN_NONE	// set to input initially
 
 // Master control register--active low.

@@ -19,13 +19,11 @@
 
 // Local definitions.
 
-#include "comm.h"
 #include "gpiodef.h"
 #include "miscsubs.h"
 #include "globals.h"
 #include "tapedriver.h"
 #include "pertbits.h"
-#include "filedef.h"
 
 //  Static variables used here.
 
@@ -486,7 +484,7 @@ unsigned int TapeWrite( uint8_t *Buf, int Buflen)
   if ( bcount != 0)
   {
     gpio_clear( PCTRL_GPIO, PCTRL_TACK | PCTRL_LBUF);      // start transfer ACK
-	gpio_port_write( PDATA_GPIO, (uint16_t)(~*bptr++) << 8);    // get a byte
+    gpio_port_write( PDATA_GPIO, (uint16_t)(~*bptr++) << 8);   // get a byte
     gpio_set( PCTRL_GPIO, PCTRL_TACK | PCTRL_LBUF);        // ack the transfer
     bcount--;
 
@@ -516,12 +514,12 @@ unsigned int TapeWrite( uint8_t *Buf, int Buflen)
  //	Load next byte and ack the empty buffer.
 
         gpio_clear( PCTRL_GPIO, PCTRL_TACK | PCTRL_LBUF);	// start transfer ACK
-		gpio_port_write( PDATA_GPIO, (uint16_t)(~*bptr++) << 8);	// load next byte
+        gpio_port_write( PDATA_GPIO, (uint16_t)(~*bptr++) << 8);	// load next byte
         gpio_set( PCTRL_GPIO, PCTRL_TACK | PCTRL_LBUF);  // ack the transfer
 
 //	If we're at the second-to-last word, set "last word" flag.  
 
-        if (bcount == 2)
+        if (bcount == 1)
         {
           gpio_set( PCMD_GPIO, PCMD_BIT);	// set all bits to one
           gpio_clear( PCMD_GPIO, PC_ILWD);       // assert last word

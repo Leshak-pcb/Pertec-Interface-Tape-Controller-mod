@@ -1,4 +1,11 @@
-#ifdef USE_USB
+/*  USB CDC driver for tape controller.
+ *  ISR-driven RX and TX so tape I/O is never blocked by USB.
+ *
+ *  RX: ISR fills InQ ring buffer via cdc_rx callback.
+ *  TX: USWriteBlock memcpys into TxQ ring buffer and returns.
+ *      ISR drains TxQ 64 bytes at a time via tx_pump/tx_complete.
+ */
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -9,692 +16,461 @@
 #include <libopencm3/stm32/desig.h>
 #include <libopencm3/cm3/common.h>
 #include <libopencm3/usb/usbd.h>
-#include <libopencm3/usb/msc.h>
 #include <libopencm3/stm32/f4/nvic.h>
 #include <libopencm3/usb/cdc.h>
 #include <libopencm3/cm3/scb.h>
 #include <libopencm3/usb/dwc/otg_fs.h>
+#include <libopencm3/cm3/nvic.h>
 
 #include "dbserial.h"
-
-#include "sdiosubs.h"
-#include "comm.h"
 #include "usbserial.h"
 
-#define SIZEOFARRAY(x) (sizeof(x) / sizeof((x)[0]))
+#define USB_DATA_EP_IN   0x81
+#define USB_DATA_EP_OUT  0x01
+#define USB_CDC_EP_IN    0x83
 
-#define USB_DATA_ENDPOINT_IN  0x81
-#define USB_DATA_ENDPOINT_OUT 0x01
-#define USB_MSC_ENDPOINT_IN   0x82
-#define USB_MSC_ENDPOINT_OUT  0x02
-#define USB_CDC_ENDPOINT_IN   0x83
+#define USB_PKT  64
 
-#define INTERFACE_NO_1 0
-#define INTERFACE_NO_2 2
+/* --- Ring buffer sizes ---
+ * InQ:  48KB — holds incoming file data chunks from host
+ * TxQ:  48KB — holds outgoing image/status data for async drain
+ */
+#define INQ_SIZE 49152
+#define TXQ_SIZE 32768
 
-#define USB_PACKET_SIZE 64
-#define INPUT_QUEUE_SIZE (1024+64)        // size of input queue
+/* --- RX ring buffer --- */
+static char  RxBuf[65];
+static char  InQ[INQ_SIZE];
+static volatile int InQIn, InQOut;
 
-//	Prototypes.
+/* --- TX ring buffer --- */
+static uint8_t TxQ[TXQ_SIZE];
+static volatile int TxQIn, TxQOut;
+static volatile bool TxActive;    /* true if a USB TX is in progress */
 
-static uint32_t get_block_count(void);
-static int read_block(uint32_t lba, uint8_t *copy_to);
-static int write_block(uint32_t lba, const uint8_t *copy_from);
-static void usb_suspend_callback( void);
+static char usb_serial_number[13];
+static usbd_device *udev;
+static bool usb_connected = false;
 
-static char
-  ReceiveBuffer[ 65],                   // Where characters come in
-  InputQueue[ INPUT_QUEUE_SIZE];        // where we queue input up 
+/* Forward declarations */
+static void tx_pump(void);
 
-static volatile int
-  InQIn,
-  InQOut;                               // input queue in/out
+/* ---- descriptors ---- */
 
-static char 
-  usb_serial_number[13]; /* 12 bytes of desig and a \0 */
-
-static usbd_device *usb_device;
-
-static bool 
-  usb_is_connected = false;
-
-static const struct 
-  usb_device_descriptor dev_descr = 
-{
-  .bLength = USB_DT_DEVICE_SIZE,
-  .bDescriptorType = USB_DT_DEVICE,
-  .bcdUSB = 0x0200,
-  .bDeviceClass = 0xEF,
-  .bDeviceSubClass = 0x02,
-  .bDeviceProtocol = 0x01,
-  .bMaxPacketSize0 = 64,
-  .idVendor = 0x0483,         // ST Microelectronics
-  .idProduct = 0x5740,        // STM32F407--the easiest one we can use
-  .bcdDevice = 0x0200,
-  .iManufacturer = 1,
-  .iProduct = 2,
-  .iSerialNumber = 3,
-  .bNumConfigurations = 1,
+static const struct usb_device_descriptor dev_descr = {
+    .bLength            = USB_DT_DEVICE_SIZE,
+    .bDescriptorType    = USB_DT_DEVICE,
+    .bcdUSB             = 0x0200,
+    .bDeviceClass       = USB_CLASS_CDC,
+    .bDeviceSubClass    = 0,
+    .bDeviceProtocol    = 0,
+    .bMaxPacketSize0    = 64,
+    .idVendor           = 0x0483,
+    .idProduct          = 0x5740,
+    .bcdDevice          = 0x0200,
+    .iManufacturer      = 1,
+    .iProduct           = 2,
+    .iSerialNumber      = 3,
+    .bNumConfigurations = 1,
 };
 
-static const struct 
-{
-  struct usb_cdc_header_descriptor 
-    header;
-  struct usb_cdc_call_management_descriptor 
-    call_mgmt;
-  struct usb_cdc_acm_descriptor 
-    acm;
-  struct usb_cdc_union_descriptor 
-    cdc_union;
-} __attribute__((packed))
-
-cdcacm_functional_descriptors = 
-{
-  .header =
-  {
-    .bFunctionLength = sizeof(struct usb_cdc_header_descriptor),
-    .bDescriptorType = CS_INTERFACE,
-    .bDescriptorSubtype = USB_CDC_TYPE_HEADER,
-    .bcdCDC = 0x0110,
-  },
-  .call_mgmt =
-  {
-     .bFunctionLength = sizeof(struct usb_cdc_call_management_descriptor),
-     .bDescriptorType = CS_INTERFACE,
-     .bDescriptorSubtype = USB_CDC_TYPE_CALL_MANAGEMENT,
-     .bmCapabilities = 0,
-     .bDataInterface = INTERFACE_NO_1 + 1,
-  },
-  .acm =
-  {
-     .bFunctionLength = sizeof(struct usb_cdc_acm_descriptor),
-     .bDescriptorType = CS_INTERFACE,
-     .bDescriptorSubtype = USB_CDC_TYPE_ACM,
-     .bmCapabilities = 0,
-  },
-  .cdc_union = 
-  {
-     .bFunctionLength = sizeof(struct usb_cdc_union_descriptor),
-     .bDescriptorType = CS_INTERFACE,
-     .bDescriptorSubtype = USB_CDC_TYPE_UNION,
-     .bControlInterface = INTERFACE_NO_1,
-     .bSubordinateInterface0 = INTERFACE_NO_1 + 1,
-  }
+static const struct {
+    struct usb_cdc_header_descriptor          header;
+    struct usb_cdc_call_management_descriptor call_mgmt;
+    struct usb_cdc_acm_descriptor             acm;
+    struct usb_cdc_union_descriptor           cdc_union;
+} __attribute__((packed)) cdc_func = {
+    .header = {
+        .bFunctionLength    = sizeof(struct usb_cdc_header_descriptor),
+        .bDescriptorType    = CS_INTERFACE,
+        .bDescriptorSubtype = USB_CDC_TYPE_HEADER,
+        .bcdCDC             = 0x0110,
+    },
+    .call_mgmt = {
+        .bFunctionLength    = sizeof(struct usb_cdc_call_management_descriptor),
+        .bDescriptorType    = CS_INTERFACE,
+        .bDescriptorSubtype = USB_CDC_TYPE_CALL_MANAGEMENT,
+        .bmCapabilities     = 0,
+        .bDataInterface     = 1,
+    },
+    .acm = {
+        .bFunctionLength    = sizeof(struct usb_cdc_acm_descriptor),
+        .bDescriptorType    = CS_INTERFACE,
+        .bDescriptorSubtype = USB_CDC_TYPE_ACM,
+        .bmCapabilities     = 0,
+    },
+    .cdc_union = {
+        .bFunctionLength    = sizeof(struct usb_cdc_union_descriptor),
+        .bDescriptorType    = CS_INTERFACE,
+        .bDescriptorSubtype = USB_CDC_TYPE_UNION,
+        .bControlInterface  = 0,
+        .bSubordinateInterface0 = 1,
+    }
 };
 
-static const struct usb_endpoint_descriptor comm_endp[] = 
-{
-  {
-    .bLength = USB_DT_ENDPOINT_SIZE,
-    .bDescriptorType = USB_DT_ENDPOINT,
-    .bEndpointAddress = USB_CDC_ENDPOINT_IN,
-    .bmAttributes = USB_ENDPOINT_ATTR_INTERRUPT,
-    .wMaxPacketSize = 16,
-    .bInterval = 255,
-  }
+static const struct usb_endpoint_descriptor comm_ep[] = {{
+    .bLength          = USB_DT_ENDPOINT_SIZE,
+    .bDescriptorType  = USB_DT_ENDPOINT,
+    .bEndpointAddress = USB_CDC_EP_IN,
+    .bmAttributes     = USB_ENDPOINT_ATTR_INTERRUPT,
+    .wMaxPacketSize   = 16,
+    .bInterval        = 255,
+}};
+
+static const struct usb_endpoint_descriptor data_ep[] = {
+    {
+        .bLength          = USB_DT_ENDPOINT_SIZE,
+        .bDescriptorType  = USB_DT_ENDPOINT,
+        .bEndpointAddress = USB_DATA_EP_OUT,
+        .bmAttributes     = USB_ENDPOINT_ATTR_BULK,
+        .wMaxPacketSize   = USB_PKT,
+        .bInterval        = 1,
+    },
+    {
+        .bLength          = USB_DT_ENDPOINT_SIZE,
+        .bDescriptorType  = USB_DT_ENDPOINT,
+        .bEndpointAddress = USB_DATA_EP_IN,
+        .bmAttributes     = USB_ENDPOINT_ATTR_BULK,
+        .wMaxPacketSize   = USB_PKT,
+        .bInterval        = 1,
+    }
 };
 
-static const struct usb_endpoint_descriptor data_endp[] = 
-{
-  {
-    .bLength = USB_DT_ENDPOINT_SIZE,
-    .bDescriptorType = USB_DT_ENDPOINT,
-    .bEndpointAddress = USB_DATA_ENDPOINT_OUT,
-    .bmAttributes = USB_ENDPOINT_ATTR_BULK,
-    .wMaxPacketSize = USB_PACKET_SIZE,
-    .bInterval = 1,
-  },
-  {
-    .bLength = USB_DT_ENDPOINT_SIZE,
-    .bDescriptorType = USB_DT_ENDPOINT,
-    .bEndpointAddress = USB_DATA_ENDPOINT_IN,
-    .bmAttributes = USB_ENDPOINT_ATTR_BULK,
-    .wMaxPacketSize = USB_PACKET_SIZE,
-    .bInterval = 1,
-  }
-};
-
-static const struct usb_endpoint_descriptor msc_endp[] = 
-{
-  {
-   .bLength = USB_DT_ENDPOINT_SIZE,
-   .bDescriptorType = USB_DT_ENDPOINT,
-   .bEndpointAddress = USB_MSC_ENDPOINT_OUT,
-   .bmAttributes = USB_ENDPOINT_ATTR_BULK,
-   .wMaxPacketSize = USB_PACKET_SIZE,
-   .bInterval = 1,
-  },
-  {
-    .bLength = USB_DT_ENDPOINT_SIZE,
-    .bDescriptorType = USB_DT_ENDPOINT,
-    .bEndpointAddress = USB_MSC_ENDPOINT_IN,
-    .bmAttributes = USB_ENDPOINT_ATTR_BULK,
-    .wMaxPacketSize = USB_PACKET_SIZE,
-    .bInterval = 1,
-  }
-};
-
-static const struct usb_interface_descriptor comm_iface[] = 
-{
-  {
-    .bLength = USB_DT_INTERFACE_SIZE,
-    .bDescriptorType = USB_DT_INTERFACE,
-    .bInterfaceNumber = INTERFACE_NO_1,
-    .bAlternateSetting = 0,
-    .bNumEndpoints = 1,
-    .bInterfaceClass = USB_CLASS_CDC,
+static const struct usb_interface_descriptor comm_iface[] = {{
+    .bLength            = USB_DT_INTERFACE_SIZE,
+    .bDescriptorType    = USB_DT_INTERFACE,
+    .bInterfaceNumber   = 0,
+    .bAlternateSetting  = 0,
+    .bNumEndpoints      = 1,
+    .bInterfaceClass    = USB_CLASS_CDC,
     .bInterfaceSubClass = USB_CDC_SUBCLASS_ACM,
     .bInterfaceProtocol = USB_CDC_PROTOCOL_AT,
-    .iInterface = 0,
+    .iInterface         = 0,
+    .endpoint           = comm_ep,
+    .extra              = &cdc_func,
+    .extralen           = sizeof(cdc_func),
+}};
 
-    .endpoint = comm_endp,
-
-    .extra = &cdcacm_functional_descriptors,
-    .extralen = sizeof(cdcacm_functional_descriptors),
-  }
-};
-
-static const struct usb_interface_descriptor data_iface[] = 
-{
-  {
-    .bLength = USB_DT_INTERFACE_SIZE,
-    .bDescriptorType = USB_DT_INTERFACE,
-    .bInterfaceNumber = INTERFACE_NO_1 + 1,
-    .bAlternateSetting = 0,
-    .bNumEndpoints = 2,
-    .bInterfaceClass = USB_CLASS_DATA,
+static const struct usb_interface_descriptor data_iface[] = {{
+    .bLength            = USB_DT_INTERFACE_SIZE,
+    .bDescriptorType    = USB_DT_INTERFACE,
+    .bInterfaceNumber   = 1,
+    .bAlternateSetting  = 0,
+    .bNumEndpoints      = 2,
+    .bInterfaceClass    = USB_CLASS_DATA,
     .bInterfaceSubClass = 0,
     .bInterfaceProtocol = 0,
-    .iInterface = 0,
+    .iInterface         = 0,
+    .endpoint           = data_ep,
+}};
 
-    .endpoint = data_endp,
-  }
+static const struct usb_interface ifaces[] = {
+    { .num_altsetting = 1, .altsetting = comm_iface },
+    { .num_altsetting = 1, .altsetting = data_iface },
 };
 
-static const struct usb_interface_descriptor msc_iface[] = 
-{
-  {
-    .bLength = USB_DT_INTERFACE_SIZE,
-    .bDescriptorType = USB_DT_INTERFACE,
-    .bInterfaceNumber = INTERFACE_NO_2,
-    .bAlternateSetting = 0,
-    .bNumEndpoints = 2,
-    .bInterfaceClass = USB_CLASS_MSC,
-    .bInterfaceSubClass = USB_MSC_SUBCLASS_SCSI,
-    .bInterfaceProtocol = USB_MSC_PROTOCOL_BBB,
-    .iInterface = 0,
-
-    .endpoint = msc_endp,
-  }
+static const struct usb_config_descriptor cfg_descr = {
+    .bLength             = USB_DT_CONFIGURATION_SIZE,
+    .bDescriptorType     = USB_DT_CONFIGURATION,
+    .wTotalLength        = 0,
+    .bNumInterfaces      = 2,
+    .bConfigurationValue = 1,
+    .iConfiguration      = 0,
+    .bmAttributes        = 0x80,
+    .bMaxPower           = 0x32,
+    .interface           = ifaces,
 };
 
-static const struct usb_iface_assoc_descriptor assoc_descr[] = 
-{
-	{
-	.bLength = USB_DT_INTERFACE_ASSOCIATION_SIZE,
-	.bDescriptorType = USB_DT_INTERFACE_ASSOCIATION,
-	.bFirstInterface = 0,  //  First associated interface is comm_iface, interface ID is 0
-	.bInterfaceCount = 2,  //  We have 2 associated interfaces: comm_iface and data_iface
-	.bFunctionClass = USB_CLASS_CDC,            //  This is a USB CDC (Comms Device Class) interface
-	.bFunctionSubClass = USB_CDC_SUBCLASS_ACM,  //  That implements ACM (Abstract Control Model)
-	.bFunctionProtocol = USB_CDC_PROTOCOL_AT,   //  Using the AT protocol
-	.iFunction = 0  //  Name of Serial Port (index of string descriptor)
-	}
+static const char *usb_strings[] = {
+    "Tape Controller",
+    "",
+    usb_serial_number,
 };
 
-static const struct usb_interface ifaces[] = 
+uint8_t usbd_control_buffer[128];
+
+/* ---- CDC control callback ---- */
+
+static enum usbd_request_return_codes cdc_ctrl(
+    usbd_device *dev, struct usb_setup_data *req,
+    uint8_t **buf, uint16_t *len,
+    void (**complete)(usbd_device *, struct usb_setup_data *))
 {
-  {
-    .num_altsetting = 1,
-    .altsetting = comm_iface,
-	.iface_assoc = assoc_descr,
-  },
-  {
-    .num_altsetting = 1,
-    .altsetting = data_iface,
-  },
-  {
-    .num_altsetting = 1,
-    .altsetting = msc_iface,
-  },
-};
-
-static const struct usb_config_descriptor config_descr = 
-{
-  .bLength = USB_DT_CONFIGURATION_SIZE,
-  .bDescriptorType = USB_DT_CONFIGURATION,
-  .wTotalLength = 0,
-  .bNumInterfaces = 3,
-  .bConfigurationValue = 1,
-  .iConfiguration = 0,
-  .bmAttributes = 0x80,
-  .bMaxPower = 0x32,
-  .interface = ifaces,
-};
-
-static const char *usb_strings[] = 
-{
-  "Tubatstuff",
-  "Tape Controller",
-  usb_serial_number,
-};
-
-// Buffer to be used for control requests. 
-
-uint8_t 
-  usbd_control_buffer[128];
-
-//*	CDC ACM Control Request - Serivce CDC ACM control request.
-//	----------------------------------------------------------
-//
-
-static enum usbd_request_return_codes cdcacm_control_request(
-        usbd_device *usbd_dev, struct usb_setup_data *req, 
-        uint8_t **buf, uint16_t *len, 
-        void (**complete)(usbd_device *usbd_dev, struct usb_setup_data *req)) 
-{
-
-  (void)complete;
-  (void)usbd_dev;
-
-// Dummy line codig for the benefit of Windows
-
-  static const struct usb_cdc_line_coding line_coding = 
-  {
-    .dwDTERate = 115200,
-    .bCharFormat = USB_CDC_1_STOP_BITS,
-    .bParityType = USB_CDC_NO_PARITY,
-    .bDataBits = 0x08
-  };
-
-  switch (req->bRequest) 
-  {
-    case USB_CDC_REQ_SET_CONTROL_LINE_STATE: 
-      return USBD_REQ_HANDLED;
-
-    case USB_CDC_REQ_GET_LINE_CODING:
-      if ( *len < sizeof(struct usb_cdc_line_coding) ) 
-      {
-	return USBD_REQ_NOTSUPP;
-      }
-      *buf = (uint8_t *) &line_coding;
-      *len = sizeof(struct usb_cdc_line_coding);
-      return USBD_REQ_HANDLED;
-
-    case USB_CDC_REQ_SET_LINE_CODING:
-      if (*len < sizeof(struct usb_cdc_line_coding)) 
-      {
-        return USBD_REQ_NOTSUPP;
-      }
-      return USBD_REQ_HANDLED;
-  } // switch
-  return USBD_REQ_NOTSUPP;
-} // cdcacm_control_request
-
-
-//  CDC_ACM Received data request.
-//  ------------------------------
-//
-//  This is where we get a data packet from the host.
-//
-
-static void cdcacm_data_rx_cb(usbd_device *usbd_dev, uint8_t ep)
-{
-  int 
-    len,
-    i;
-
-  (void)ep;
-
-  len = usbd_ep_read_packet(usbd_dev, USB_DATA_ENDPOINT_OUT, 
-            ReceiveBuffer, USB_PACKET_SIZE);
-
-  for ( i = 0; i < len; i++)
-  {
-    int iq;
-    iq = InQIn+1;
-    if ( iq >= INPUT_QUEUE_SIZE)
-      iq = 0;
-    if ( iq != InQOut)
-    {  
-      InputQueue[InQIn] = ReceiveBuffer[i];
-      InQIn = iq;               // next in
+    (void)complete; (void)dev;
+    static const struct usb_cdc_line_coding lc = {
+        .dwDTERate   = 115200,
+        .bCharFormat = USB_CDC_1_STOP_BITS,
+        .bParityType = USB_CDC_NO_PARITY,
+        .bDataBits   = 0x08
+    };
+    switch (req->bRequest) {
+        case USB_CDC_REQ_SET_CONTROL_LINE_STATE:
+            return USBD_REQ_HANDLED;
+        case USB_CDC_REQ_GET_LINE_CODING:
+            if (*len < sizeof(lc)) return USBD_REQ_NOTSUPP;
+            *buf = (uint8_t *)&lc;
+            *len = sizeof(lc);
+            return USBD_REQ_HANDLED;
+        case USB_CDC_REQ_SET_LINE_CODING:
+            if (*len < sizeof(lc)) return USBD_REQ_NOTSUPP;
+            return USBD_REQ_HANDLED;
     }
-  } // for each received character
-} // cdcacm_data_rx_cb
+    return USBD_REQ_NOTSUPP;
+}
 
-static void usb_cdc_set_config_callback(usbd_device *usbd_dev, uint16_t wValue) {
+/* ---- RX callback (ISR context) ---- */
+
+static void cdc_rx(usbd_device *dev, uint8_t ep)
+{
+    int len, i;
+    (void)ep;
+    len = usbd_ep_read_packet(dev, USB_DATA_EP_OUT, RxBuf, USB_PKT);
+    for (i = 0; i < len; i++) {
+        int nxt = InQIn + 1;
+        if (nxt >= INQ_SIZE) nxt = 0;
+        if (nxt != InQOut) {
+            InQ[InQIn] = RxBuf[i];
+            InQIn = nxt;
+        }
+    }
+}
+
+/* ---- TX pump and callback (ISR context) ---- */
+
+/*  tx_pump – send next chunk from TxQ to the USB IN endpoint.
+ *  Called from ISR context (tx_complete or kicked by USWriteBlock).
+ */
+static void tx_pump(void)
+{
+    int in  = TxQIn;    /* snapshot volatile */
+    int out = TxQOut;
+
+    if (in == out) {
+        TxActive = false;
+        return;
+    }
+
+    /* Calculate contiguous bytes available up to wrap point. */
+    int avail;
+    if (in > out)
+        avail = in - out;
+    else
+        avail = TXQ_SIZE - out;
+
+    if (avail > USB_PKT)
+        avail = USB_PKT;
+
+    if (usbd_ep_write_packet(udev, USB_DATA_EP_IN,
+                             (uint8_t *)&TxQ[out], avail) != 0) {
+        out += avail;
+        if (out >= TXQ_SIZE) out = 0;
+        TxQOut = out;
+        TxActive = true;
+    }
+    /* If write_packet returns 0, endpoint busy — retry on next interrupt. */
+}
+
+/*  tx_complete – IN endpoint TX-complete callback. Sends next chunk. */
+static void tx_complete(usbd_device *dev, uint8_t ep)
+{
+    (void)dev; (void)ep;
+    tx_pump();
+}
+
+/* ---- Config callback ---- */
+
+static void cdc_setcfg(usbd_device *dev, uint16_t wValue)
+{
     (void)wValue;
+    if (!usb_connected) usb_connected = true;
 
-// We are being configured, usb must be connected.
+    usbd_ep_setup(dev, USB_DATA_EP_OUT, USB_ENDPOINT_ATTR_BULK,
+                  USB_PKT, cdc_rx);
+    usbd_ep_setup(dev, USB_DATA_EP_IN,  USB_ENDPOINT_ATTR_BULK,
+                  USB_PKT, tx_complete);   /* TX complete fires tx_pump */
+    usbd_ep_setup(dev, USB_CDC_EP_IN,   USB_ENDPOINT_ATTR_INTERRUPT,
+                  16, NULL);
 
-  if (!usb_is_connected) 
-  {
-    usb_is_connected = true;
-  }
+    usbd_register_control_callback(dev,
+        USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
+        USB_REQ_TYPE_TYPE  | USB_REQ_TYPE_RECIPIENT,
+        cdc_ctrl);
+}
 
-  usbd_ep_setup(usbd_dev, USB_DATA_ENDPOINT_OUT, USB_ENDPOINT_ATTR_BULK, USB_PACKET_SIZE, cdcacm_data_rx_cb);
-  usbd_ep_setup(usbd_dev, USB_DATA_ENDPOINT_IN, USB_ENDPOINT_ATTR_BULK, USB_PACKET_SIZE, NULL);
-  usbd_ep_setup(usbd_dev, USB_CDC_ENDPOINT_IN, USB_ENDPOINT_ATTR_INTERRUPT, 16, NULL);
-
-  usbd_register_control_callback(usbd_dev,
-     USB_REQ_TYPE_CLASS | USB_REQ_TYPE_INTERFACE,
-     USB_REQ_TYPE_TYPE | USB_REQ_TYPE_RECIPIENT,
-     cdcacm_control_request);
-} // usb_cdc_set_config_callback
-
-static void usb_suspend_callback() 
+static void cdc_suspend(void)
 {
-// We are being suspended, disconnect.
-  if (usb_is_connected) 
-  {
-        usb_is_connected = false;
-  }
-} // usb_suspend
+    usb_connected = false;
+}
 
-//*	Mass storage routines.
-//	----------------------
-//	
-//	All refer to routines in dskio.c
-//
+/* ---- Public API ---- */
 
-static uint32_t get_block_count(void) 
+int USInit(void)
 {
-  DBprintf( "Get block count returns %d\n", SD_GetCardSize());
+    rcc_periph_clock_enable(RCC_GPIOA);
+    rcc_periph_clock_enable(RCC_OTGFS);
 
-    return SD_GetCardSize();
-} // get_block_count
+    gpio_mode_setup(GPIOA, GPIO_MODE_AF, GPIO_PUPD_NONE, GPIO11 | GPIO12);
+    gpio_set_af(GPIOA, GPIO_AF10, GPIO11 | GPIO12);
 
-//*	Read an SD block.
-//	-----------------
-//
-//	Called from the MSC driver
-//
+    desig_get_unique_id_as_string(usb_serial_number, sizeof(usb_serial_number));
 
-static int read_block(uint32_t lba, uint8_t *copy_to) 
+    OTG_FS_GCCFG |= OTG_GCCFG_NOVBUSSENS | OTG_GCCFG_PWRDWN;
+    OTG_FS_GCCFG &= ~(OTG_GCCFG_VBUSBSEN | OTG_GCCFG_VBUSASEN);
+    OTG_FS_GUSBCFG |= OTG_GUSBCFG_FDMOD;
+
+    udev = usbd_init(&otgfs_usb_driver,
+                     &dev_descr, &cfg_descr,
+                     usb_strings, 3,
+                     usbd_control_buffer, sizeof(usbd_control_buffer));
+
+    usbd_register_set_config_callback(udev, cdc_setcfg);
+    usbd_register_suspend_callback(udev, cdc_suspend);
+
+    /* Enable ISR-driven USB for both RX and TX. */
+    nvic_enable_irq(NVIC_OTG_FS_IRQ);
+
+    TxQIn = 0;
+    TxQOut = 0;
+    TxActive = false;
+
+    return 0;
+}
+
+void otg_fs_isr(void)
 {
+    if (udev) usbd_poll(udev);
+}
 
-  int stat;
+bool usb_get_connected(void) { return usb_connected; }
+void usb_disconnect(void)    { if (udev) usbd_disconnect(udev, true); }
 
-  stat = SD_ReadBlocks( copy_to, lba, 1);
-  SD_WaitComplete();
-  return stat;
-} // read_block
-
-//*	Write an SD block
-//	-----------------
-//
-//	Called from the MSC driver
-//	
-
-static int write_block(uint32_t lba, const uint8_t *copy_from) 
+void USClear(void)
 {
+    InQIn = 0;
+    InQOut = 0;
+}
 
-  int stat;
+/* ---- RX functions ---- */
 
-  stat = SD_WriteBlocks( (void *) copy_from, lba, 1);
-  SD_WaitComplete();
-  return stat;
-} // write_block
-
-
-//  USInit - Initialize USB interface.
-//  -----------------------------------
-//
-//  Must be called before any I/O is done.  Returns 0.
-//
-
-int USInit(void) 
+/*  USGetchar – block until a byte is available.
+ *  Calls usbd_poll with ISR disabled for early-init compatibility.
+ *  During TapeWrite the ISR fills InQ in the background.
+ */
+int USGetchar(void)
 {
-
-  rcc_periph_clock_enable(RCC_GPIOA);
-//  rcc_periph_clock_enable(RCC_OTGHS);
-  rcc_periph_clock_enable(RCC_OTGFS);
-
-  gpio_mode_setup(GPIOA, GPIO_MODE_AF, GPIO_PUPD_NONE, GPIO11 | GPIO12);
-  gpio_set_af(GPIOA, GPIO_AF10, GPIO11 | GPIO12);
-
-  desig_get_unique_id_as_string(usb_serial_number, sizeof(usb_serial_number));
-
-  OTG_FS_GCCFG |= OTG_GCCFG_NOVBUSSENS | OTG_GCCFG_PWRDWN;
-  OTG_FS_GCCFG &= ~(OTG_GCCFG_VBUSBSEN | OTG_GCCFG_VBUSASEN);
-  OTG_FS_GUSBCFG |= OTG_GUSBCFG_FDMOD;		// force device mode
-
-  usb_device = usbd_init(&otgfs_usb_driver,
-                         &dev_descr,
-                         &config_descr,
-                         usb_strings,
-                         SIZEOFARRAY(usb_strings),
-                         usbd_control_buffer,
-                         sizeof(usbd_control_buffer));
-
-
-  usbd_register_set_config_callback(usb_device, usb_cdc_set_config_callback);
-  usbd_register_suspend_callback(usb_device, usb_suspend_callback);
-
-  if (!SD_GetCardSize())
-  {
-    DBprintf( "Initializing SD I/O\n");
-    SD_Init();				// if SD not initialized
-    DBprintf( "SD init returns\n");
-  }
-
-  usb_msc_init(usb_device,
-               USB_MSC_ENDPOINT_IN,
-               USB_PACKET_SIZE,
-               USB_MSC_ENDPOINT_OUT,
-               USB_PACKET_SIZE,
-               "Sydex",
-               "SD Card",
-               "0.01",
-               get_block_count(),
-               read_block,
-               write_block);
-
-  return 0;    
-} // USInit
-
-
-void otg_fs_isr(void) 
-{
-  if (usb_device) 
-  {
-      usbd_poll(usb_device);
-  }
-} // otg_fs_isr
-
-bool usb_get_connected(void) 
-{
-  return usb_is_connected;
-} // usb_get_connected
-
-void usb_disconnect( void) 
-{
-  if (usb_device) 
-  {
-    usbd_disconnect(usb_device, true);
-  }
-} // usb_disconnect
-
-//*	Character Input.
-//	----------------
-
-//*     USClear - Clear buffer contents.
-//      --------------------------------
-//
-//      Removes any initialization messages from input buffer.
-//
-
-void USClear( void)
-{
-
-  InQIn = 0;            
-  InQOut = 0;           // empty the input buffer
-} // USClear
-
-//  USGetchar - Get a character from input.
-//  ---------------------------------------
-//
-//    Not the most efficient.  We ignore any buffer overflow.
-//
-
-int USGetchar( void)
-{
-
-  char
-    retChar;
-
-  if ( !usb_is_connected)
-    USInit();             // if not initialized, do it.
-  while (InQIn == InQOut)
-  {
-    usbd_poll( usb_device);       // wait for input
-  } // get a character if there's none
-  
-//  At this point we know that there's something in the buffer.  
-  
-  retChar = InputQueue[ InQOut++];      // get the character
-  if ( InQOut >= INPUT_QUEUE_SIZE)
-    InQOut = 0;                         // wrap around to the start
-  return (unsigned char) retChar;
-} // USGetchar
-
-//* USCharReady - See if a character is waiting.
-//  --------------------------------------------
-//
-//  Return 0 if no character; 1 otherwise.
-//
-
-int USCharReady( void)
-{
-  if ( !usb_is_connected)
-    USInit();             // if not initialized, do it.
-
-  usbd_poll(usb_device);    // poll
-  return ( InQIn == InQOut) ? 0 : 1;
-} // USCharReady
-
-//*	Character output.
-//	-----------------
-
-
-//* USWritechar - Write a single character without "cooking"
-//  --------------------------------------------------------
-//
-//    Just passes the data through.
-//
-
-int USWritechar( char What)
-{
-
-  if ( !usb_is_connected)
-    USInit();             // if not initialized, do it.
-
-  while (usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
-      (uint8_t *)&What, 1) == 0);
-
-  usbd_poll(usb_device);    // poll
-  return What;
-} // USWritechar
-
-
-//* USPutchar - Put a single character to output.
-//  ---------------------------------------------
-//
-//    If you've got a string, use USPuts(); it's faster.
-//
-
-int USPutchar( char What)
-{
-
-  const char *crlf="\r\n";
-
-  if ( !usb_is_connected)
-    USInit();             // if not initialized, do it.
-  if ( What == '\n')
-  {
-    while (usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
-      (uint8_t *) crlf, 2) == 0);
-  }
-  else  
-  {
-    while (usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
-      (uint8_t *)&What, 1) == 0);
-  }
-  usbd_poll(usb_device);    // poll
-  return What;
-} // USPutchar
-
-//* USPuts - Put a character string to output.
-//  ------------------------------------------
-//
-//  Uses packet-mode transfer, so is somewhat faster.
-//
-
-void USPuts( char *What)
-{
- 
-  char
-    localBuf[64];
-  char 
-    *p;
-  int
-    i;
-
-   
-  if ( !usb_is_connected)
-    USInit();             // if not initialized, do it.
-
-  while (*What)
-  {
-    p = localBuf;
-    for (  i = 0; i < 62; i++)
-    {
-      if ( *What == 0)
-        break;
-      if ( *What == '\n')
-      {
-        *p++ = '\r';        // make sure of cr-lf  
-        i++;
-      } // convert LF to CR-LF  
-      *p++ = *What++;
-    } // for
-    if ( i)
-    {  // if we have anything to write
-      while (usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
-        (uint8_t *) localBuf, i) == 0);
+    while (InQIn == InQOut) {
+        nvic_disable_irq(NVIC_OTG_FS_IRQ);
+        usbd_poll(udev);
+        nvic_enable_irq(NVIC_OTG_FS_IRQ);
     }
-    usbd_poll(usb_device);    // poll
-  } // until we've reached the end.
-  return;
-} // USPuts
+    char c = InQ[InQOut++];
+    if (InQOut >= INQ_SIZE) InQOut = 0;
+    return (unsigned char)c;
+}
 
-//*  USWriteBlock - Write a block of characters without "cooking"
-//   ------------------------------------------------------------
-//
-//      This is a bit more efficient than single-character writes.
-//
-//      Always returns zero.
-//
-
-int USWriteBlock( uint8_t *What, int Count)
+int USCharReady(void)
 {
+    nvic_disable_irq(NVIC_OTG_FS_IRQ);
+    usbd_poll(udev);
+    nvic_enable_irq(NVIC_OTG_FS_IRQ);
+    return (InQIn != InQOut) ? 1 : 0;
+}
 
-  int 
-    thisPass;
+/*  USReadBlock – bulk read from InQ.
+ *  Uses memcpy on contiguous chunks for speed.
+ */
+int USReadBlock(uint8_t *Buf, int Count)
+{
+    while (Count > 0) {
+        while (InQIn == InQOut) {
+            nvic_disable_irq(NVIC_OTG_FS_IRQ);
+            usbd_poll(udev);
+            nvic_enable_irq(NVIC_OTG_FS_IRQ);
+        }
+        int in = InQIn;
+        int avail;
+        if (in >= InQOut)
+            avail = in - InQOut;
+        else
+            avail = INQ_SIZE - InQOut;
+        if (avail > Count)
+            avail = Count;
+        memcpy(Buf, &InQ[InQOut], avail);
+        Buf    += avail;
+        Count  -= avail;
+        InQOut += avail;
+        if (InQOut >= INQ_SIZE)
+            InQOut = 0;
+    }
+    return 0;
+}
 
-  while ( Count != 0)
-  {
-      thisPass = ( Count >= USB_PACKET_SIZE) ? USB_PACKET_SIZE : Count;
-      
-      while( usbd_ep_write_packet(usb_device, USB_DATA_ENDPOINT_IN, 
-           What, thisPass) == 0)
-        usbd_poll(usb_device);  // poll
-      What += thisPass;         // advance buffer
-      Count -= thisPass;
-  }
-  return 0;
+/* ---- TX functions ---- */
 
-} //  USWriteBlock
-#endif
+/*  USWriteBlock – queue data for background USB transmission.
+ *  Copies into TxQ ring buffer via memcpy and returns immediately.
+ *  If TxQ is full, spins briefly waiting for ISR to drain it.
+ *  The ISR sends 64-byte packets from TxQ via tx_pump/tx_complete.
+ */
+int USWriteBlock(uint8_t *buf, int count)
+{
+    while (count > 0) {
+        int in  = TxQIn;
+        int out = TxQOut;   /* volatile read */
+
+        /* Available space (leave 1 slot for full/empty distinction). */
+        int space;
+        if (in >= out)
+            space = TXQ_SIZE - in + out - 1;
+        else
+            space = out - in - 1;
+
+        if (space == 0)
+            continue;       /* spin — ISR is draining TxQ */
+
+        int chunk = (count < space) ? count : space;
+
+        /* Copy with wrap-around handling. */
+        int toEnd = TXQ_SIZE - in;
+        if (toEnd >= chunk) {
+            memcpy(&TxQ[in], buf, chunk);
+        } else {
+            memcpy(&TxQ[in], buf, toEnd);
+            memcpy(&TxQ[0], buf + toEnd, chunk - toEnd);
+        }
+
+        in += chunk;
+        if (in >= TXQ_SIZE) in -= TXQ_SIZE;
+        TxQIn = in;       /* single volatile write */
+
+        buf   += chunk;
+        count -= chunk;
+
+        /* Kick the pump if it's idle. */
+        if (!TxActive) {
+            nvic_disable_irq(NVIC_OTG_FS_IRQ);
+            if (!TxActive)      /* double-check under IRQ lock */
+                tx_pump();
+            nvic_enable_irq(NVIC_OTG_FS_IRQ);
+        }
+    }
+    return 0;
+}
+
+int USWritechar(char c)
+{
+    USWriteBlock((uint8_t *)&c, 1);
+    return c;
+}
+
+int USPutchar(char c)
+{
+    return USWritechar(c);
+}
+
+void USPuts(char *s)
+{
+    int len = strlen(s);
+    if (len)
+        USWriteBlock((uint8_t *)s, len);
+}
